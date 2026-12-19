@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* On-screen UI for the T-Embed CC1101 cell scanner: radar sweep, live cell
- * list, signal meter and radio self-test, driven by the rotary encoder and
- * the side key. The radio stays on core 1; this task only draws and posts
- * requests through scanner_request(). */
+/* On-screen UI for the T-Embed CC1101 cell scanner: cell list, scan progress,
+ * signal meter and radio self-test, driven by the rotary encoder (GPIO 4/5,
+ * press GPIO 0) and the side key (GPIO 6). The radio/scan task runs on core 1;
+ * this task runs on core 0 and posts requests through scanner_request().
+ *
+ * No animated graphics: the screen is redrawn only on input/state changes, and
+ * while scanning only the frequency/count/progress area is repainted in place.
+ * This avoids the flashing a full-frame sweep animation caused on the panel. */
 #include "ui.h"
 #include "ui_gfx.h"
 #include "sdr_os.h"
@@ -23,12 +27,10 @@
 #define PIN_ENC_KEY 0
 #define PIN_SIDE_KEY 6
 
-#define PI_F 3.14159265f
+#define SCAN_REDRAW_MS 250
+#define METER_REDRAW_MS 250
 
-#define RADAR_D 63
-#define RADAR_R 31
-
-static uint16_t C_BG, C_PANEL, C_DARK, C_GRID, C_GREEN, C_CYAN, C_DIM, C_WHITE, C_YELLOW, C_ORANGE,
+static uint16_t C_BG, C_PANEL, C_GRID, C_GREEN, C_CYAN, C_DIM, C_WHITE, C_YELLOW, C_ORANGE,
 	C_RED, C_BARBG, C_SELBLANK;
 
 enum { V_LIST = 0, V_MENU, V_METER, V_SELFTEST };
@@ -51,7 +53,6 @@ static const char *const menu_items[] = {
 static void colors_init(void) {
 	C_BG = ui_rgb(4, 8, 12);
 	C_PANEL = ui_rgb(10, 24, 32);
-	C_DARK = ui_rgb(4, 30, 22);
 	C_GRID = ui_rgb(16, 74, 52);
 	C_GREEN = ui_rgb(70, 255, 130);
 	C_CYAN = ui_rgb(70, 220, 255);
@@ -81,6 +82,14 @@ static void fmt_1(float v, char *out, size_t n, bool plus) {
 	snprintf(out, n, "%s%d.%d", neg ? "-" : (plus ? "+" : ""), x / 10, x % 10);
 }
 
+/* Pad a string with spaces to a fixed width so repainting in place leaves no
+ * stale characters behind (buf must have room for width + 1). */
+static void pad_str(char *s, int width) {
+	int len = (int)strlen(s);
+	while (len < width) s[len++] = ' ';
+	s[len] = 0;
+}
+
 static void header_right(char *out, size_t n, bool scanning) {
 	if (scanning) {
 		snprintf(out, n, "SCANNING");
@@ -105,95 +114,13 @@ static void draw_footer(const char *s, uint16_t color) {
 	ui_gfx_text((UI_W - w) / 2, UI_H - 12, s, color, C_PANEL, 1);
 }
 
-/* ------------------------------------------------------------------------- */
-/* Radar widget                                                               */
-/* ------------------------------------------------------------------------- */
-
-static void rput(uint16_t *b, int x, int y, uint16_t c) {
-	if (x >= 0 && y >= 0 && x < RADAR_D && y < RADAR_D) b[y * RADAR_D + x] = c;
+static void draw_centered(int y, const char *s, uint16_t fg, int scale) {
+	int w = ui_gfx_text_w(s, scale);
+	if (w > UI_W) w = UI_W;
+	int x = (UI_W - w) / 2;
+	if (x < 0) x = 0;
+	ui_gfx_text(x, y, s, fg, C_BG, scale);
 }
-
-static void rline(uint16_t *b, int x0, int y0, int x1, int y1, uint16_t c) {
-	int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
-	int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
-	int err = dx + dy;
-	for (;;) {
-		rput(b, x0, y0, c);
-		if (x0 == x1 && y0 == y1) break;
-		const int e2 = 2 * err;
-		if (e2 >= dy) {
-			err += dy;
-			x0 += sx;
-		}
-		if (e2 <= dx) {
-			err += dx;
-			y0 += sy;
-		}
-	}
-}
-
-static void rcircle(uint16_t *b, int cx, int cy, int r, uint16_t c) {
-	int x = r, y = 0, err = 1 - r;
-	while (x >= y) {
-		rput(b, cx + x, cy + y, c);
-		rput(b, cx + y, cy + x, c);
-		rput(b, cx - x, cy + y, c);
-		rput(b, cx - y, cy + x, c);
-		rput(b, cx + x, cy - y, c);
-		rput(b, cx + y, cy - x, c);
-		rput(b, cx - x, cy - y, c);
-		rput(b, cx - y, cy - x, c);
-		y++;
-		if (err < 0) err += 2 * y + 1;
-		else {
-			x--;
-			err += 2 * (y - x) + 1;
-		}
-	}
-}
-
-static void radar_blit(int x, int y, int angle, const struct cell *cells, int n) {
-	uint16_t *b = ui_gfx_scratch();
-	const int W = RADAR_D, cx = RADAR_R, cy = RADAR_R;
-	for (int i = 0; i < W * W; i++) b[i] = C_DARK;
-	rcircle(b, cx, cy, RADAR_R, C_GRID);
-	rcircle(b, cx, cy, (RADAR_R * 2) / 3, C_GRID);
-	rcircle(b, cx, cy, RADAR_R / 3, C_GRID);
-	for (int i = -RADAR_R; i <= RADAR_R; i++) {
-		rput(b, cx + i, cy, C_GRID);
-		rput(b, cx, cy + i, C_GRID);
-	}
-	/* Fading sweep trail: 16 rays behind the leading edge. */
-	for (int t = 15; t >= 0; t--) {
-		const int a = angle - t * 4;
-		const float rad = (float)a * PI_F / 180.0f;
-		const int ex = cx + (int)lroundf((float)RADAR_R * cosf(rad));
-		const int ey = cy + (int)lroundf((float)RADAR_R * sinf(rad));
-		uint16_t col;
-		if (t == 0) col = C_GREEN;
-		else col = ui_rgb(0, (uint8_t)(240 - t * 14), (uint8_t)(110 - t * 6));
-		rline(b, cx, cy, ex, ey, col);
-	}
-	/* Blips: deterministic positions from PCI + frequency, pulsing on the sweep. */
-	for (int i = 0; i < n; i++) {
-		const uint32_t h = ((uint32_t)cells[i].pci * 2654435761u) ^ ((uint32_t)cells[i].khz * 2246822519u);
-		const int ang = (int)(h % 360u);
-		const int radp = 8 + (int)((h >> 9) % (uint32_t)(RADAR_R - 10));
-		const float rr = (float)radp * PI_F / 180.0f;
-		const int bx = cx + (int)lroundf((float)radp * cosf((float)ang * PI_F / 180.0f));
-		const int by = cy + (int)lroundf((float)radp * sinf((float)ang * PI_F / 180.0f));
-		(void)rr;
-		const int behind = (angle - ang + 360) % 360;
-		const uint16_t bc = (i == sel && view == V_LIST) ? C_WHITE : (behind < 60 ? C_YELLOW : C_CYAN);
-		for (int dy = -1; dy <= 1; dy++)
-			for (int dx = -1; dx <= 1; dx++) rput(b, bx + dx, by + dy, bc);
-	}
-	ui_gfx_blit(x, y, RADAR_D, RADAR_D, b);
-}
-
-/* ------------------------------------------------------------------------- */
-/* Screens                                                                    */
-/* ------------------------------------------------------------------------- */
 
 static void draw_bar(int x, int y, int w, int h, int pct, uint16_t col) {
 	if (pct < 0) pct = 0;
@@ -219,7 +146,31 @@ static void draw_snr_bar(int x, int y, float snr, bool selected) {
 	}
 }
 
-static void draw_list(const struct cell *cells, int n, uint32_t now) {
+/* ------------------------------------------------------------------------- */
+/* List / scan screens                                                        */
+/* ------------------------------------------------------------------------- */
+
+/* Repaint only the parts that change during a scan (no full-screen clear). */
+static void draw_scan_progress(void) {
+	if (view != V_LIST || g_st != ST_SCANNING) return;
+	int32_t lo = scan_lo_khz, hi = scan_hi_khz, cur = scan_cur_khz;
+	if (cur < lo) cur = lo;
+	if (cur > hi) cur = hi;
+	int pct = (hi > lo) ? (int)(((int64_t)(cur - lo) * 100) / (hi - lo)) : 0;
+	if (pct < 0) pct = 0;
+	if (pct > 100) pct = 100;
+
+	char buf[32];
+	fmt_freq(cur, buf, sizeof(buf)); /* always 6 chars, e.g. 2140.0 */
+	ui_gfx_text(16, 38, buf, C_CYAN, C_BG, 2);
+	snprintf(buf, sizeof(buf), "CELLS FOUND: %-3d", (int)g_cells_n);
+	ui_gfx_text(16, 66, buf, C_YELLOW, C_BG, 1);
+	snprintf(buf, sizeof(buf), "SWEEP %3d%%", pct);
+	ui_gfx_text(16, 82, buf, C_DIM, C_BG, 1);
+	draw_bar(16, 102, 288, 12, pct, C_GREEN);
+}
+
+static void draw_list(const struct cell *cells, int n) {
 	char buf[64], rbuf[40];
 	const bool scanning = (g_st == ST_SCANNING);
 	header_right(rbuf, sizeof(rbuf), scanning);
@@ -227,41 +178,22 @@ static void draw_list(const struct cell *cells, int n, uint32_t now) {
 	ui_gfx_fill(0, 17, UI_W, UI_H - 17 - 14, C_BG);
 
 	if (scanning) {
-		const int sweep = (int)((now / 9) % 360);
-		radar_blit(8, 28, sweep, cells, n);
-		int32_t lo = scan_lo_khz, hi = scan_hi_khz, cur = scan_cur_khz;
-		if (cur < lo) cur = lo;
-		if (cur > hi) cur = hi;
-		if (lo <= 0 || hi <= lo) {
-			lo = 1;
-			hi = 1;
-			cur = 1;
-		}
-		fmt_freq(cur, buf, sizeof(buf));
-		ui_gfx_text(84, 28, buf, C_CYAN, C_BG, 2);
-		ui_gfx_text(84 + 6 * 12 + 6, 36, "MHZ", C_DIM, C_BG, 1);
+		/* Static chrome; draw_scan_progress() fills the changing values. */
 		if (g_scan_band > 0) snprintf(buf, sizeof(buf), "BAND %d", g_scan_band);
 		else snprintf(buf, sizeof(buf), "ALL FDD BANDS");
-		ui_gfx_text(84, 50, buf, C_WHITE, C_BG, 1);
-		snprintf(buf, sizeof(buf), "CELLS FOUND: %d", (int)g_cells_n);
-		ui_gfx_text(84, 66, buf, C_YELLOW, C_BG, 1);
-		const int pct = (int)(((int64_t)(cur - lo) * 100) / (hi - lo));
-		snprintf(buf, sizeof(buf), "SWEEP %d%%", pct);
-		ui_gfx_text(84, 82, buf, C_DIM, C_BG, 1);
-		draw_bar(84, 100, 224, 10, pct, C_GREEN);
-		static const char *const dots[] = {"LISTENING", "LISTENING.", "LISTENING..", "LISTENING..."};
-		ui_gfx_text(84, 124, dots[(now / 300) % 4], C_GREEN, C_BG, 1);
+		ui_gfx_text(16, 24, buf, C_WHITE, C_BG, 1);
+		ui_gfx_text(96, 46, "MHZ", C_DIM, C_BG, 1);
+		ui_gfx_text(16, 124, "RECEIVE ONLY - LISTENING", C_GREEN, C_BG, 1);
 		draw_footer("SIDE: STOP SCAN    PRESS: MENU", C_DIM);
+		draw_scan_progress();
 		return;
 	}
 
 	if (n <= 0) {
-		const int sweep = (int)((now / 12) % 360);
-		radar_blit(8, 55, sweep, cells, 0);
-		ui_gfx_text(86, 42, "READY TO SCAN", C_GREEN, C_BG, 2);
-		ui_gfx_text(86, 70, "NO CELLS YET", C_DIM, C_BG, 1);
-		ui_gfx_text(86, 88, "PRESS KNOB: MENU", C_WHITE, C_BG, 1);
-		ui_gfx_text(86, 102, "SIDE KEY: RESCAN", C_WHITE, C_BG, 1);
+		draw_centered(46, "READY TO SCAN", C_GREEN, 2);
+		draw_centered(74, "NO CELLS YET", C_DIM, 1);
+		draw_centered(94, "PRESS KNOB: MENU", C_WHITE, 1);
+		draw_centered(108, "SIDE KEY: RESCAN", C_WHITE, 1);
 		draw_footer("TURN: SCROLL    PRESS: MENU", C_DIM);
 		return;
 	}
@@ -298,7 +230,6 @@ static void draw_list(const struct cell *cells, int n, uint32_t now) {
 		ui_gfx_text(216, ty, buf, fg, bg, 1);
 		ui_gfx_text(252, ty, "DB", chosen ? C_BG : C_DIM, bg, 1);
 	}
-	/* scrollbar dots on the right edge */
 	if (n > rows) {
 		const int track = UI_H - 17 - 14 - 20;
 		const int thumb = (track * rows) / n;
@@ -321,59 +252,73 @@ static void draw_menu(void) {
 	draw_footer("TURN: MOVE    PRESS: SELECT    SIDE: BACK", C_DIM);
 }
 
-static void draw_meter(uint32_t now) {
+/* ------------------------------------------------------------------------- */
+/* Signal meter                                                               */
+/* ------------------------------------------------------------------------- */
+
+static void draw_meter(bool force_full) {
 	struct cell c;
 	int rc, khz, pci;
 	uint32_t seq;
 	scanner_meter_copy(&c, &rc, &khz, &pci, &seq);
 	(void)seq;
-	char buf[64], b2[32];
-	draw_header("SIGNAL METER", false);
-	ui_gfx_fill(0, 17, UI_W, UI_H - 17 - 14, C_BG);
-	fmt_freq(khz, b2, sizeof(b2));
-	snprintf(buf, sizeof(buf), "BAND %d   %s MHZ   PCI %d", scan_band(khz), b2, pci);
-	ui_gfx_text(10, 23, buf, C_CYAN, C_BG, 1);
+	static int last_rc = -99, last_khz = -1, last_pci = -2;
+	const bool full = force_full || rc != last_rc || khz != last_khz || pci != last_pci;
+	last_rc = rc;
+	last_khz = khz;
+	last_pci = pci;
 
-	if (rc == 2) {
-		ui_gfx_text(10, 56, "STARTING METER...", C_DIM, C_BG, 1);
+	char buf[64], b2[32], big[24];
+	if (full) {
+		draw_header("SIGNAL METER", false);
+		ui_gfx_fill(0, 17, UI_W, UI_H - 17 - 14, C_BG);
+		fmt_freq(khz, b2, sizeof(b2));
+		snprintf(buf, sizeof(buf), "BAND %d   %s MHZ   PCI %d", scan_band(khz), b2, pci);
+		ui_gfx_text(10, 23, buf, C_CYAN, C_BG, 1);
+		ui_gfx_text(10, 42, "SNR", C_DIM, C_BG, 1);
 		draw_footer("PRESS OR SIDE: BACK", C_DIM);
-		return;
-	}
-	if (rc == 3) {
-		ui_gfx_text(10, 56, "TUNE FAILED", C_RED, C_BG, 2);
-		draw_footer("PRESS OR SIDE: BACK", C_DIM);
-		return;
-	}
-	if (rc == -1) {
-		ui_gfx_text(10, 50, "IMAGE / MIRROR SIGNAL", C_ORANGE, C_BG, 1);
-		ui_gfx_text(10, 66, "NOT A REAL CELL - TRY ANOTHER", C_DIM, C_BG, 1);
-		draw_footer("PRESS OR SIDE: BACK", C_DIM);
-		return;
-	}
-	if (rc == 0) {
-		ui_gfx_text(10, 50, "NO CELL AT THIS FREQUENCY", C_YELLOW, C_BG, 1);
-		static const char *const dots[] = {"SEARCHING", "SEARCHING.", "SEARCHING..", "SEARCHING..."};
-		ui_gfx_text(10, 66, dots[(now / 250) % 4], C_DIM, C_BG, 1);
-		draw_footer("PRESS OR SIDE: BACK", C_DIM);
-		return;
 	}
 
-	/* Live reading */
+	switch (rc) {
+	case 2:
+		if (full) ui_gfx_text(10, 56, "STARTING METER...", C_DIM, C_BG, 1);
+		return;
+	case 3:
+		if (full) ui_gfx_text(10, 56, "TUNE FAILED", C_RED, C_BG, 2);
+		return;
+	case -1:
+		if (full) {
+			ui_gfx_text(10, 50, "IMAGE / MIRROR SIGNAL", C_ORANGE, C_BG, 1);
+			ui_gfx_text(10, 66, "NOT A REAL CELL - TRY ANOTHER", C_DIM, C_BG, 1);
+		}
+		return;
+	case 0:
+		if (full) {
+			ui_gfx_text(10, 50, "NO CELL AT THIS FREQUENCY", C_YELLOW, C_BG, 1);
+			ui_gfx_text(10, 66, "SEARCHING...", C_DIM, C_BG, 1);
+		}
+		return;
+	default:
+		break;
+	}
+
+	/* Live reading: repaint only these values (padded to fixed widths). */
 	uint16_t snr_col = C_GREEN;
 	if (c.snr_db < 6.0f) snr_col = C_ORANGE;
 	else if (c.snr_db < 12.0f) snr_col = C_YELLOW;
 	fmt_1(c.snr_db, buf, sizeof(buf), false);
-	ui_gfx_text(10, 42, "SNR", C_DIM, C_BG, 1);
-	char big[24];
 	snprintf(big, sizeof(big), "%.12s DB", buf);
+	pad_str(big, 10);
 	ui_gfx_text(40, 38, big, snr_col, C_BG, 2);
 	fmt_1(c.signal_db, buf, sizeof(buf), true);
 	snprintf(b2, sizeof(b2), "SIGNAL %.12s DB", buf);
+	pad_str(b2, 16);
 	ui_gfx_text(186, 42, b2, C_WHITE, C_BG, 1);
 	snprintf(b2, sizeof(b2), "CFO %+d HZ", (int)lroundf(c.cfo_hz));
+	pad_str(b2, 14);
 	ui_gfx_text(186, 56, b2, C_DIM, C_BG, 1);
 
-	/* Big 20-segment signal bar. */
+	/* 20-segment signal bar. */
 	const int segs = 20, sw = 12, gap = 3, bh = 22;
 	int filled = (int)lroundf((c.snr_db + 3.0f) * (float)segs / 24.0f);
 	if (filled < 0) filled = 0;
@@ -381,43 +326,39 @@ static void draw_meter(uint32_t now) {
 	for (int i = 0; i < segs; i++) {
 		const int sx = 10 + i * (sw + gap);
 		if (i < filled) {
-			uint16_t col = (i < 7) ? C_RED : (i < 14 ? C_YELLOW : C_GREEN);
-			if (i == filled - 1 && ((now / 150) % 2)) col = C_WHITE;
+			const uint16_t col = (i < 7) ? C_RED : (i < 14 ? C_YELLOW : C_GREEN);
 			ui_gfx_fill(sx, 76, sw, bh, col);
 		} else {
 			ui_gfx_fill(sx, 76, sw, bh, C_BARBG);
 		}
 	}
-	snprintf(b2, sizeof(b2), "SPACE %d  PORTS %d  WIDTH %d", (int)(c.nprb * 180), (int)c.ports,
-		 c.sib1 ? 10 : 0);
 	if (c.sib1 && c.si.nplmn > 0) {
-		snprintf(b2, sizeof(b2), "PLMN %03d-%02d  TAC %u  CELL %u", c.si.plmn[0].mcc, c.si.plmn[0].mnc,
+		snprintf(buf, sizeof(buf), "PLMN %03d-%02d  TAC %u  CELL %u", c.si.plmn[0].mcc, c.si.plmn[0].mnc,
 			 (unsigned)c.si.tac, (unsigned)c.si.cell_id);
 	} else {
-		snprintf(b2, sizeof(b2), "NO SIB1 (NO OPERATOR INFO)");
+		snprintf(buf, sizeof(buf), "NO SIB1 (NO OPERATOR INFO)");
 	}
-	ui_gfx_text(10, 108, b2, C_DIM, C_BG, 1);
-	/* Blinking REC-style dot */
-	if ((now / 400) % 2) ui_gfx_fill(10, 126, 6, 6, C_RED);
-	ui_gfx_text(20, 125, "LIVE - RECEIVE ONLY", C_DIM, C_BG, 1);
-	draw_footer("PRESS OR SIDE: BACK", C_DIM);
+	pad_str(buf, 48);
+	ui_gfx_text(10, 108, buf, C_DIM, C_BG, 1);
+	if (full) ui_gfx_text(10, 126, "LIVE - RECEIVE ONLY", C_DIM, C_BG, 1);
 }
 
-static void draw_selftest(uint32_t now) {
+/* ------------------------------------------------------------------------- */
+/* Radio self-test                                                            */
+/* ------------------------------------------------------------------------- */
+
+static void draw_selftest(void) {
 	draw_header("RADIO SELF-TEST", false);
 	ui_gfx_fill(0, 17, UI_W, UI_H - 17 - 14, C_BG);
+	char buf[64];
 	if (g_st == ST_SELFTEST) {
-		const int sweep = (int)((now / 7) % 360);
-		radar_blit(8, 46, sweep, NULL, 0);
-		ui_gfx_text(86, 54, "RUNNING SYNTHETIC CELLS", C_GREEN, C_BG, 1);
-		static const char *const dots[] = {"TESTING", "TESTING.", "TESTING..", "TESTING..."};
-		ui_gfx_text(86, 74, dots[(now / 250) % 4], C_YELLOW, C_BG, 1);
-		ui_gfx_text(86, 94, "30 CELLS + 10 NOISE BURSTS", C_DIM, C_BG, 1);
+		ui_gfx_text(10, 46, "RUNNING SYNTHETIC CELLS", C_GREEN, C_BG, 1);
+		ui_gfx_text(10, 66, "30 CELLS + 10 NOISE BURSTS", C_DIM, C_BG, 1);
+		ui_gfx_text(10, 82, "THE RADIO IS TESTING ITSELF...", C_DIM, C_BG, 1);
 		draw_footer("SIDE: BACK", C_DIM);
 		return;
 	}
 	const int cases = scan_selftest_cases, bad = scan_selftest_bad, ph = scan_selftest_phantoms;
-	char buf[64];
 	if (cases == 0) {
 		ui_gfx_text(10, 50, "SELF-TEST HAS NOT RUN YET", C_DIM, C_BG, 1);
 		ui_gfx_text(10, 70, "MENU > RADIO SELF-TEST", C_WHITE, C_BG, 1);
@@ -432,7 +373,7 @@ static void draw_selftest(uint32_t now) {
 	ui_gfx_text(10, 74, buf, C_WHITE, C_BG, 1);
 	snprintf(buf, sizeof(buf), "SEARCH %d MS   IDENTIFY %d MS", scan_selftest_search_ms, scan_selftest_ident_ms);
 	ui_gfx_text(10, 90, buf, C_DIM, C_BG, 1);
-	ui_gfx_text(10, 114, "THE RADIO'S LTE RECEIVE PATH IS HEALTHY", C_DIM, C_BG, 1);
+	ui_gfx_text(10, 116, "THE LTE RECEIVE PATH IS HEALTHY", C_DIM, C_BG, 1);
 	draw_footer("PRESS OR SIDE: BACK", C_DIM);
 }
 
@@ -463,7 +404,7 @@ static int enc_read(void) {
 	enc_last = cur;
 	if (enc_acc >= 4) {
 		enc_acc -= 4;
-		return -1; /* clockwise: move down / next */
+		return -1;
 	}
 	if (enc_acc <= -4) {
 		enc_acc += 4;
@@ -603,58 +544,64 @@ static void ui_task(void *arg) {
 	meter_khz = 0;
 	meter_pci = -1;
 	uint32_t last_seq = g_scan_seq;
-	uint32_t last_frame = 0;
+	uint32_t last_redraw = 0;
 	bool dirty = true;
 	if (!ok) sdr_console_printf("ui: display init failed\n");
 
 	for (;;) {
 		const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
-		if (ok) {
-			const int step = enc_read();
-			if (step) {
-				handle_enc(step);
-				dirty = true;
+		if (!ok) {
+			vTaskDelay(pdMS_TO_TICKS(100));
+			continue;
+		}
+		const int step = enc_read();
+		if (step) {
+			handle_enc(step);
+			dirty = true;
+		}
+		if (key_press(&k_click, now)) {
+			handle_click();
+			dirty = true;
+		}
+		if (key_press(&k_side, now)) {
+			handle_side();
+			dirty = true;
+		}
+		const int st = g_st;
+		if (st != last_state) {
+			if (st == ST_SCANNING) {
+				sel = 0;
+				scroll_off = 0;
 			}
-			if (key_press(&k_click, now)) {
-				handle_click();
-				dirty = true;
-			}
-			if (key_press(&k_side, now)) {
-				handle_side();
-				dirty = true;
-			}
-			const int st = g_st;
-			if (st != last_state) {
-				if (st == ST_SCANNING) {
-					sel = 0;
-					scroll_off = 0;
-				}
-				last_state = st;
-				dirty = true;
-			}
-			if (g_scan_seq != last_seq) {
-				last_seq = g_scan_seq;
-				dirty = true;
-			}
-			if (g_cells_n > 0 && sel >= g_cells_n) sel = g_cells_n - 1;
-			const bool animated = (st == ST_SCANNING) || (st == ST_SELFTEST) || (view == V_METER) ||
-					      (view == V_LIST && g_cells_n == 0);
-			if (dirty || (animated && now - last_frame >= 70)) {
-				struct cell cells[SCAN_CELLS_MAX];
-				int n = 0;
-				scanner_cells_copy(cells, &n);
-				if (view == V_MENU) draw_menu();
-				else if (view == V_METER) draw_meter(now);
-				else if (view == V_SELFTEST) draw_selftest(now);
-				else draw_list(cells, n, now);
-				dirty = false;
-				last_frame = now;
-			}
+			last_state = st;
+			dirty = true;
+		}
+		if (g_scan_seq != last_seq) {
+			last_seq = g_scan_seq;
+			dirty = true;
+		}
+		if (g_cells_n > 0 && sel >= g_cells_n) sel = g_cells_n - 1;
+
+		if (dirty) {
+			struct cell cells[SCAN_CELLS_MAX];
+			int n = 0;
+			scanner_cells_copy(cells, &n);
+			if (view == V_MENU) draw_menu();
+			else if (view == V_METER) draw_meter(true);
+			else if (view == V_SELFTEST) draw_selftest();
+			else draw_list(cells, n);
+			dirty = false;
+			last_redraw = now;
+		} else if (view == V_LIST && st == ST_SCANNING && now - last_redraw >= SCAN_REDRAW_MS) {
+			draw_scan_progress();
+			last_redraw = now;
+		} else if (view == V_METER && now - last_redraw >= METER_REDRAW_MS) {
+			/* Only repaint live values after the first sample is available. */
+			if (g_st == ST_METER) draw_meter(false);
+			last_redraw = now;
 		}
 		vTaskDelay(pdMS_TO_TICKS(8));
 	}
 }
 
-void ui_start(void) {
-	xTaskCreatePinnedToCore(ui_task, "ui", 10240, NULL, 3, NULL, 0);
-}
+void ui_start(void) { xTaskCreatePinnedToCore(ui_task, "ui", 10240, NULL, 3, NULL, 0); }
