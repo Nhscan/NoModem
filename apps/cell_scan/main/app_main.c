@@ -7,6 +7,8 @@
 
 #include "esp_idf_version.h"
 #include "esp_system.h"
+#include "esp_ota_ops.h"
+#include "esp_partition.h"
 
 #include <esp_sdr/esp_sdr.h>
 
@@ -148,6 +150,13 @@ static void scan_task(void *arg)
 
 void app_main(void)
 {
+	/* Dual-boot companion patch: when running from an OTA slot, clear the OTA
+	 * selection so the next reset returns to the other slot (Bruce). On a plain
+	 * standalone build there is no otadata partition and this is a no-op. */
+	const esp_partition_t *otadata =
+			esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, NULL);
+	if (otadata != NULL) (void)esp_partition_erase_range(otadata, 0, otadata->size);
+
 	sdr_os_init();
 	esp_log_set_vprintf(sdr_console_vprintf);
 	if (xTaskCreatePinnedToCore(scan_task, "scan", 16384, NULL, 5, NULL, SCAN_CORE) != pdPASS)
