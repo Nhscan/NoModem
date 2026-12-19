@@ -13,7 +13,7 @@ jobs:
     container: espressif/idf:v6.1.1
     steps:
       - uses: actions/checkout@v4
-      - name: Build (apps/cell_scan/CMakeLists.txt sets -ffile-prefix-map: no build paths in the image)
+      - name: "Build (apps/cell_scan/CMakeLists.txt sets -ffile-prefix-map: no build paths in the image)"
         shell: bash
         run: |
           . "$IDF_PATH/export.sh"
