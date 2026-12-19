@@ -4,7 +4,7 @@ set(repo ${CMAKE_CURRENT_LIST_DIR}/../../..)
 # sib1.c: plain C, also built on the PC).
 idf_component_register(SRCS "app_main.c" "scan.c" "pss.c" "sss.c" "synth.c" "sib1.c" "../../lab_shell.c"
                        INCLUDE_DIRS "." "../.."
-                       REQUIRES esp_sdr sdr_os lte_phy board_xtal esp_timer)
+                       REQUIRES esp_sdr sdr_os lte_phy board_xtal esp_timer esp_partition app_update)
 # lte_phy_internal.h (the PHY worker's start) is not in lte_phy's public include folder.
 target_include_directories(${COMPONENT_LIB} PRIVATE ${repo}/components/lte_phy)
 set_source_files_properties(pss.c sss.c synth.c PROPERTIES COMPILE_OPTIONS "-O2;-ffast-math")
