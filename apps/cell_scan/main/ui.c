@@ -365,10 +365,10 @@ static void draw_meter(uint32_t now) {
 	fmt_1(c.snr_db, buf, sizeof(buf), false);
 	ui_gfx_text(10, 42, "SNR", C_DIM, C_BG, 1);
 	char big[24];
-	snprintf(big, sizeof(big), "%s DB", buf);
+	snprintf(big, sizeof(big), "%.12s DB", buf);
 	ui_gfx_text(40, 38, big, snr_col, C_BG, 2);
 	fmt_1(c.signal_db, buf, sizeof(buf), true);
-	snprintf(b2, sizeof(b2), "SIGNAL %s DB", buf);
+	snprintf(b2, sizeof(b2), "SIGNAL %.12s DB", buf);
 	ui_gfx_text(186, 42, b2, C_WHITE, C_BG, 1);
 	snprintf(b2, sizeof(b2), "CFO %+d HZ", (int)lroundf(c.cfo_hz));
 	ui_gfx_text(186, 56, b2, C_DIM, C_BG, 1);
