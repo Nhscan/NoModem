@@ -44,6 +44,14 @@ void scan_selftest(void);
 /* Non-zero: the scan prints each burst (power, PSS per root), each SSS verdict and each MIB try (`diag`). */
 extern int scan_diag;
 int scan_init(void);
+/* Live progress + UI hooks used by the on-screen UI. */
+extern volatile int scan_running, scan_cancel, scan_live_cells;
+extern volatile int32_t scan_lo_khz, scan_hi_khz, scan_cur_khz;
+extern volatile int scan_selftest_cases, scan_selftest_bad, scan_selftest_phantoms;
+extern volatile int scan_selftest_search_ms, scan_selftest_ident_ms;
+void scan_ui_publish(const struct cell *cells, int n);
+int scan_meter_tune(int32_t khz);
+int scan_meter_once(int32_t khz, int pci, int shifts, struct cell *out);
 /* The band of a downlink frequency (the common one when bands overlap), 0 if none. */
 int scan_band(int32_t khz);
 

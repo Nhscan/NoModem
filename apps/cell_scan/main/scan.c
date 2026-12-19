@@ -49,6 +49,10 @@ int scan_init(void)
 }
 
 int scan_diag;
+volatile int scan_running, scan_cancel, scan_live_cells;
+volatile int32_t scan_lo_khz, scan_hi_khz, scan_cur_khz;
+volatile int scan_selftest_cases, scan_selftest_bad, scan_selftest_phantoms;
+volatile int scan_selftest_search_ms, scan_selftest_ident_ms;
 
 static int tune_khz(int32_t khz)
 {
@@ -271,10 +275,18 @@ int scan_run(const int32_t (*ranges)[2], int nranges, int shifts, struct cell *o
 {
 	const int64_t t = esp_timer_get_time();
 	int n = 0, points = 0, unreachable = 0;
+	scan_running = 1;
+	scan_live_cells = 0;
+	if (nranges > 0) {
+		scan_lo_khz = ranges[0][0];
+		scan_hi_khz = ranges[nranges - 1][1];
+		scan_cur_khz = scan_lo_khz;
+	}
 	for (int r = 0; r < nranges; r++) {
 		P("scan: %ld.%ld - %ld.%ld MHz\n", (long)(ranges[r][0] / 1000), (long)(ranges[r][0] % 1000 / 100),
 		  (long)(ranges[r][1] / 1000), (long)(ranges[r][1] % 1000 / 100));
-		for (int32_t khz = ranges[r][0]; khz <= ranges[r][1] && n < max; khz += 100, points++) {
+		for (int32_t khz = ranges[r][0]; khz <= ranges[r][1] && n < max && !scan_cancel; khz += 100, points++) {
+			scan_cur_khz = khz;
 			if (tune_khz(khz) != 0) {
 				unreachable++;
 				continue;
@@ -301,6 +313,8 @@ int scan_run(const int32_t (*ranges)[2], int nranges, int shifts, struct cell *o
 					P("scan: crystal %ld ppb from this cell; offset search now +-15 kHz\n", (long)found[i].ppb);
 				}
 				n += !again;
+				scan_live_cells = n;
+				scan_ui_publish(out, n);
 			}
 			if (points % 100 == 99) P("scan: %ld.%ld MHz, %d cells\n", (long)(khz / 1000), (long)(khz % 1000 / 100), n);
 		}
@@ -308,7 +322,29 @@ int scan_run(const int32_t (*ranges)[2], int nranges, int shifts, struct cell *o
 	qsort(out, (size_t)n, sizeof(*out), by_khz);
 	P("scan: %d points (%d not tunable), %d cells, %.0f s\n", points, unreachable, n,
 	  (double)(esp_timer_get_time() - t) / 1e6);
+	scan_cur_khz = scan_hi_khz;
+	scan_running = 0;
+	scan_live_cells = n;
+	scan_ui_publish(out, n);
 	return n;
+}
+
+int scan_meter_tune(int32_t khz) { return tune_khz(khz); }
+
+/* One live signal-meter sample for the UI (the same maths as scan_lock's loop). */
+int scan_meter_once(int32_t khz, int pci, int shifts, struct cell *out)
+{
+	struct cell f[6];
+	const int n = pss_round(shifts, f, 6);
+	int b = -1;
+	for (int i = 0; i < n; i++)
+		if ((pci < 0 || f[i].pci == pci) && (b < 0 || f[i].signal_db > f[b].signal_db)) b = i;
+	if (b < 0) return 0;
+	if (!real_cell(&f[b])) return -1;
+	f[b].khz = khz;
+	f[b].band = scan_band(khz);
+	*out = f[b];
+	return 1;
 }
 
 int scan_xtal_measure(const struct cell *cells, int n, int32_t *ppb, int *which)
@@ -476,6 +512,11 @@ void scan_selftest(void)
 		pss_search(g_x0, n0, CS_SHIFTS_WIDE, &h);
 		phantoms += cs_identify(g_x0, n0, g_x1, n1, h.cand[h.best], &id) != 0;
 	}
+	scan_selftest_cases = cases;
+	scan_selftest_bad = bad;
+	scan_selftest_phantoms = phantoms;
+	scan_selftest_search_ms = (int)(search_us / cases / 1000);
+	scan_selftest_ident_ms = (int)(ident_us / cases / 1000);
 	P("selftest: %d cells, %d wrong; noise only: %d phantoms of 10; per burst: search %lld ms, identify %lld ms\n",
 	  cases, bad, phantoms, (long long)(search_us / cases / 1000), (long long)(ident_us / cases / 1000));
 }
