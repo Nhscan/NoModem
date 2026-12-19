@@ -562,7 +562,7 @@ static void draw_meter(bool force) {
 
 	if (c.sib1) {
 		char op[48];
-		plmns_str(c, op, sizeof(op));
+		plmns_str(&c, op, sizeof(op));
 		snprintf(buf, sizeof(buf), "PLMN %.44s", op[0] ? op : "-");
 		pad_str(buf, 48);
 		snprintf(b2, sizeof(b2), "TAC %u  CELL %u  BARRED %s", c.si.tac, c.si.cell_id, c.si.barred ? "YES" : "NO");
