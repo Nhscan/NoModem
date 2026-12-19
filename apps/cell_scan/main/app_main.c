@@ -297,8 +297,12 @@ static void scan_task(void *arg)
 	} else {
 		g_xtal_ppb = ppb;
 		g_xtal_stored = g_stored ? 1 : 0;
-		P("cell_scan: ready; crystal %ld ppb (%s)\n", (long)ppb, g_stored ? "stored" : "not measured yet");
+		P("cell_scan: ready; crystal %ld ppb (%s); heap %u\n", (long)ppb, g_stored ? "stored" : "not measured yet",
+		  (unsigned)esp_get_free_heap_size());
 	}
+	/* The radio and its PSS/FFT buffers (internal RAM) are allocated before the display task starts, otherwise
+	 * the LCD driver's allocations can leave too little contiguous internal RAM for scan_init(). */
+	ui_start();
 
 	for (;;) {
 		struct scan_req req;
@@ -349,5 +353,4 @@ void app_main(void)
 	esp_log_set_vprintf(sdr_console_vprintf);
 	if (xTaskCreatePinnedToCore(scan_task, "scan", 16384, NULL, 5, NULL, SCAN_CORE) != pdPASS)
 		P("cell_scan: no memory for the task\n");
-	ui_start();
 }

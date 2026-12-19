@@ -62,7 +62,7 @@ bool ui_gfx_init(void) {
 		.sclk_io_num = PIN_TFT_SCLK,
 		.quadwp_io_num = -1,
 		.quadhd_io_num = -1,
-		.max_transfer_sz = UI_W * UI_H * 2,
+		.max_transfer_sz = SCRATCH_PIXELS * 2,
 	};
 	if (spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO) != ESP_OK) return false;
 
