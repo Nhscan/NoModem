@@ -656,5 +656,5 @@ static void ui_task(void *arg) {
 }
 
 void ui_start(void) {
-	xTaskCreatePinnedToCore(ui_task, "ui", 6144, NULL, 3, NULL, 0);
+	xTaskCreatePinnedToCore(ui_task, "ui", 10240, NULL, 3, NULL, 0);
 }
